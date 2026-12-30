@@ -164,6 +164,24 @@ button{cursor:pointer;background:none;border:none}
   box-shadow:var(--shadow);
 }
 .addbar button:hover{filter:brightness(1.06)}
+/* Voice entry. Only shown where the browser can listen (Chrome, Safari). */
+.addbar button.mic{
+  flex:none;width:48px;padding:0;display:grid;place-items:center;
+  background:var(--surface);color:var(--ink-muted);
+  border:1px solid var(--line);
+}
+.addbar button.mic svg{width:21px;height:21px}
+.addbar button.mic:hover{filter:none;color:var(--ink);background:var(--surface-2)}
+.addbar button.mic.on{
+  background:var(--danger);border-color:var(--danger);color:#fff;
+  animation:micpulse 1.3s ease-in-out infinite;
+}
+@keyframes micpulse{
+  0%,100%{box-shadow:0 0 0 0 color-mix(in srgb, var(--danger) 45%, transparent)}
+  50%{box-shadow:0 0 0 7px color-mix(in srgb, var(--danger) 0%, transparent)}
+}
+@media (prefers-reduced-motion: reduce){ .addbar button.mic.on{animation:none} }
+.addbar.listening input{border-color:var(--danger)}
 
 .suggest{
   position:absolute;inset-inline:0;top:calc(100% + 6px);z-index:15;
@@ -539,6 +557,12 @@ button{cursor:pointer;background:none;border:none}
         <input id="add-input" name="add-input" type="text" dir="auto"
                placeholder="מה צריך לקנות? אפשר גם ״2 חלב״"
                aria-label="הוספת פריט">
+        <button type="button" class="mic" id="btn-mic" aria-label="הוספה בקול" title="הוספה בקול" hidden>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="9" y="3" width="6" height="11" rx="3"/>
+            <path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7"/>
+          </svg>
+        </button>
         <button type="submit">הוספה</button>
       </form>
       <div class="suggest" id="suggest" hidden></div>
@@ -1163,7 +1187,8 @@ async function deleteIds(ids){
 
 /* opts.pack: adding as part of a pack — no toast, and an item that's already
    waiting on the list is left alone rather than bumped (the pack means "make
-   sure these are on it", not "buy another"). Returns what changed, for undo:
+   sure these are on it", not "buy another"). opts.quiet: no toast, but still
+   bumped — the caller reports several adds at once. Returns what changed, for undo:
    {added:id} or {prev:item}, or null if nothing did. */
 function addItem(rawName, presetQty, opts){
   opts = opts || {};
@@ -1186,7 +1211,7 @@ function addItem(rawName, presetQty, opts){
       next.qty = String(multiplier(existing.qty) + multiplier(presetQty || parsed.qty || "1"));
     }
     writeItem(next);
-    if(!opts.pack){
+    if(!opts.pack && !opts.quiet){
       flash(parsed.urgent && !existing.urgent
         ? "כבר ברשימה — סומן כדחוף, עכשיו " + next.qty + "."
         : "כבר ברשימה — עכשיו " + next.qty + ".");
@@ -1213,7 +1238,7 @@ function addItem(rawName, presetQty, opts){
   else attachRemembered(item.id, sl);
 
   /* Say where it landed, with one tap to move it if the guess was wrong. */
-  if(!opts.pack){
+  if(!opts.pack && !opts.quiet){
     flash(catIcon(cat) + (item.urgent ? " נוסף כדחוף ל" : " נוסף ל") + catLabel(cat), {
       label: "עריכה",
       run: function(){ openEditItem(state.items[item.id] || item); }
@@ -2638,7 +2663,312 @@ function moveSuggest(d){
   return true;
 }
 
+/* ---------------------------------------------------------------- voice */
+
+/* Spoken entry. The browser turns speech into text (he-IL); this turns one
+   breath like "חלב ביצים שתי שמנת מתוקה וקילו עגבניות" into separate lines
+   for addItem. Recognition gives no commas, so items are told apart by
+   what's been added before, the aisle keywords, and a few Hebrew patterns:
+   a ו-prefix or a number starts a new item, an adjective joins the last. */
+
+var VOICE_LEAD = /^(תוסיף|תוסיפי|תוסיפו|להוסיף|הוסף|הוסיפי|הוסיפו|תכניס|תכניסי|תכניסו|תרשום|תרשמי|תרשמו|לרשום|רשום|צריך|צריכה|צריכים|צריכות|חסר|חסרה|חסרים|חסרות|תקנה|תקני|תקנו|לקנות|תביא|תביאי|להביא|לי|גם|עוד|את|add|buy|get|we need|i need|also)\s+/i;
+var VOICE_TAIL = /\s+(לרשימה|לרשימת הקניות|לרשימת קניות|לקניות|לסל|לעגלה|בבקשה|תודה|to the list|please)$/i;
+var VOICE_JOIN = /\s+(וגם|גם|ועוד|ואחר כך|אחר כך|ואז|and|also|plus)\s+/gi;
+var VOICE_FILLER = ["אממ","אמ","אה","אהה","אההה","ממ","יאללה","בבקשה","טוב","umm","um","uh"];
+
+var NUM_WORDS = {
+  "אחד":1,"אחת":1,"שני":2,"שתי":2,"שניים":2,"שתיים":2,"זוג":2,
+  "שלוש":3,"שלושה":3,"ארבע":4,"ארבעה":4,"חמש":5,"חמישה":5,"שש":6,"שישה":6,
+  "שבע":7,"שבעה":7,"שמונה":8,"תשע":9,"תשעה":9,"עשר":10,"עשרה":10,"חצי":0.5,
+  "one":1,"two":2,"three":3,"four":4,"five":5,"six":6,"half":0.5
+};
+var VOICE_UNITS = {
+  "קילו":"kg","קילוגרם":"kg","קג":"kg","ק\"ג":"kg","ק״ג":"kg","גרם":"g","גרם.":"g",
+  "ליטר":"l","ליטרים":"l","מל":"ml","מ\"ל":"ml","מ״ל":"ml","kg":"kg","kilo":"kg","grams":"g","liter":"l"
+};
+/* Packaging said after a number carries no meaning of its own:
+   "שתי חבילות פסטה" is 2 פסטה. Without a number they stay part of the name. */
+var COUNT_WORDS = ["חבילה","חבילות","מארז","מארזים","יחידה","יחידות","בקבוק","בקבוקים",
+  "קופסה","קופסא","קופסאות","פחית","פחיות","קרטון","קרטונים","מגש","מגשים","packs","pack","bottles"];
+/* Words that describe the item before them: שמנת מתוקה, לחם מלא, חלב דחוף. */
+var MOD_WORDS = ["מתוקה","מתוק","מתוקים","חמוצה","חמוץ","חמוצים","חמוצות","לבן","לבנה","לבנים","לבנות",
+  "שחור","שחורה","שחורים","אדום","אדומה","אדומים","ירוק","ירוקה","ירוקים","צהוב","צהובה","צהובים","כתום",
+  "מלא","מלאה","מלאים","טרי","טריה","טרייה","טריים","טריות","קפוא","קפואה","קפואים","קפואות",
+  "אורגני","אורגנית","אורגניים","טחון","טחונה","טחונים","מגורד","מגורדת","מלוח","מלוחה","מלוחים",
+  "מתובל","מתובלת","ביתי","ביתית","רגיל","רגילה","רגילים","גדול","גדולה","גדולים","גדולות",
+  "קטן","קטנה","קטנים","קטנות","זית","קנולה","מריר","יווני","יוונית","מעושן","מעושנת","קלוי","קלויה",
+  "קלויים","טבעי","טבעית","שומן","שומנים","מוגז","מוגזים","דיאט","זירו","ללא","בלי","עם","של",
+  "דל","דלה","דלת","נטול","נטולת","דחוף","דחופה","דחופים","דחופות","urgent",
+  /* what a cleaning or care product is for: מרכך כביסה, משחת שיניים */
+  "כביסה","כלים","רצפה","רצפות","שיניים","טואלט","ידיים","גוף","פנים","שיער","תינוקות","אסלה","חלונות"];
+/* Of these, the ones that need the next word too: "ללא סוכר", "דל שומן". */
+var LINK_WORDS = ["ללא","בלי","עם","של","דל","דלה","דלת","נטול","נטולת"];
+/* Nouns that are only half a product alone: נייר טואלט, מיץ תפוזים, סבון כלים. */
+var HEAD_WORDS = ["נייר","מיץ","שמן","רסק","אבקת","נוזל","סבון","חזה","כרעי","שוקי","שקיות","שקית",
+  "משחת","מברשת","מברשות","ג'ל","ג׳ל","גל","קרם","חומר","רוטב","ממרח","גבינת","עוגת","חטיף","חטיפי",
+  "בקבוק","קופסת","חבילת","פחית","קרטון","מגש","מי","תרסיס","מגבוני","מגבות","פירורי","שבבי","פתיתי","קורנפלקס"];
+
+function vnorm(w){ return heNorm(String(w).toLowerCase()); }
+function vin(list, w){
+  var n = vnorm(w);
+  for(var i=0;i<list.length;i++){ if(vnorm(list[i]) === n) return true; }
+  return false;
+}
+
+/* Names this list already knows: past items, what's on it, the quick chips,
+   and the multi-word aisle keywords (נייר טואלט, אבקת כביסה). */
+function voiceKnown(){
+  var keys = {}, phrases = [];
+  function addName(n){ if(n) keys[matchKey(n)] = true; }
+  Object.keys(state.catalog).forEach(function(k){ addName(state.catalog[k].name); });
+  Object.keys(state.items).forEach(function(k){ addName(parseEntry(state.items[k].name).name); });
+  QUICK_ADD.forEach(function(q){ addName(q[0]); });
+  Object.keys(KEYWORDS).forEach(function(c){
+    KEYWORDS[c].forEach(function(w){ if(w.indexOf(" ") !== -1 && HEBREW.test(w)) phrases.push(vnorm(w)); });
+  });
+  return {keys:keys, phrases:phrases};
+}
+function voiceIsKnown(known, words){
+  var joined = words.join(" ");
+  if(known.keys[matchKey(joined)]) return true;
+  var n = vnorm(joined), wc = words.length;
+  if(wc < 2) return false;
+  for(var i=0;i<known.phrases.length;i++){
+    var p = known.phrases[i];
+    if(p.split(" ").length === wc && n.indexOf(p) === 0) return true;
+  }
+  return false;
+}
+function voiceNumber(w){
+  var s = String(w).replace(",", ".");
+  if(/^\d+(\.\d+)?$/.test(s)) return parseFloat(s);
+  var n = NUM_WORDS[String(w).toLowerCase()];
+  return n == null ? null : n;
+}
+function voiceWordy(w){
+  return voiceNumber(w) == null && !VOICE_UNITS[String(w).toLowerCase()];
+}
+
+/* "חלב ביצים וקילו עגבניות" -> ["חלב","ביצים","1kg עגבניות"] */
+function splitSpoken(text){
+  var known = voiceKnown();
+  var s = String(text).replace(/\s+/g," ").trim();
+  var prev;
+  do { prev = s; s = s.replace(VOICE_LEAD, "").replace(VOICE_TAIL, "").trim(); } while(s !== prev);
+  s = s.replace(VOICE_JOIN, " | ").replace(/\s+ו\s+/g, " | ");
+
+  var out = [];
+  s.split(/[|,.;:?،\n]+/).forEach(function(seg){
+    seg = seg.trim().replace(VOICE_LEAD, "").trim();
+    if(!seg) return;
+    var toks = seg.split(" ").filter(function(w){ return w && !vin(VOICE_FILLER, w); }).map(function(w){
+      /* ו glued to the front starts a new item: "ולחם". Keep it when the word
+         is only known with it, and leave וו words (וופל) alone. */
+      if(w.length >= 3 && w.charAt(0) === "ו" && w.charAt(1) !== "ו"){
+        var rest = w.slice(1);
+        var restKnown = known.keys[matchKey(rest)] || guessCat(rest) !== "other" ||
+                        voiceNumber(rest) != null || VOICE_UNITS[rest];
+        var wKnown = known.keys[matchKey(w)] || guessCat(w) !== "other";
+        if(restKnown || !wKnown) return {w:rest, vav:true};
+      }
+      return {w:w, vav:false};
+    });
+    out = out.concat(voiceGroup(toks, known));
+  });
+  return out;
+}
+
+function voiceGroup(toks, known){
+  var items = [], cur = null, qty = null, unit = null;
+  function start(words){
+    cur = {words: words.slice(), qty: qty, unit: unit, head: false};
+    items.push(cur);
+    qty = null; unit = null;
+  }
+  for(var i=0;i<toks.length;i++){
+    var t = toks[i], w = t.w, next = toks[i+1];
+    var n = voiceNumber(w);
+
+    /* "קוטג׳ 5 אחוז", "חלב 3%" describe the item before them. */
+    if(/^\d+(\.\d+)?%$/.test(w) && cur && !t.vav){ cur.words.push(w); continue; }
+    if(n != null && next && /^(אחוז|%)$/.test(next.w) && cur){ cur.words.push(n + "%"); i++; continue; }
+
+    if(n != null){
+      if(next && !next.vav && voiceNumber(next.w) == null){
+        qty = n;
+      } else if(cur && cur.qty == null){
+        cur.qty = n;
+      }
+      continue;
+    }
+    var u = VOICE_UNITS[w.toLowerCase()];
+    if(u){ if(qty == null) qty = 1; unit = u; continue; }
+    if(qty != null && vin(COUNT_WORDS, w)) continue;
+
+    if(cur && cur.head && !t.vav && qty == null){
+      cur.words.push(w);
+      cur.head = vin(LINK_WORDS, w);
+      continue;
+    }
+
+    var took = 0;
+    for(var k=Math.min(4, toks.length - i); k>=2; k--){
+      var slice = toks.slice(i, i+k);
+      if(slice.slice(1).some(function(x){ return x.vav || !voiceWordy(x.w); })) continue;
+      if(voiceIsKnown(known, slice.map(function(x){ return x.w; }))){ took = k; break; }
+    }
+    if(took){
+      start(toks.slice(i, i+took).map(function(x){ return x.w; }));
+      i += took - 1;
+      continue;
+    }
+
+    if(cur && !t.vav && qty == null && vin(MOD_WORDS, w) && !known.keys[matchKey(w)]){
+      cur.words.push(w);
+      cur.head = vin(LINK_WORDS, w);
+      continue;
+    }
+    start([w]);
+    cur.head = vin(HEAD_WORDS, w);
+  }
+  return items.map(function(it){
+    var name = it.words.join(" ");
+    var q = it.qty;
+    if(q == null || (q === 1 && !it.unit)) return name;
+    return String(q) + (it.unit || "") + " " + name;
+  });
+}
+
+/* What one finished utterance does: a command or a pack name runs as if
+   typed; anything else becomes one or more items, with one undo. */
+function handleVoice(text){
+  var raw = String(text).replace(/\s+/g," ").trim();
+  if(!raw){ flash("לא שמעתי מוצרים. אפשר לנסות שוב."); return; }
+  var bare = raw.replace(/[.?!،,]+$/,"").trim();
+  var isPack = sortedPacks().some(function(p){ return slug(p.name) === slug(bare); });
+  if(parseCommand(bare) || isPack){
+    if(!runEntry(bare)) document.getElementById("add-input").value = bare;
+    return;
+  }
+
+  var lines = splitSpoken(raw);
+  if(!lines.length){ flash("לא שמעתי מוצרים. אפשר לנסות שוב."); return; }
+  if(lines.length === 1){ runEntry(lines[0]); return; }
+
+  var changes = [], names = [];
+  lines.forEach(function(line){
+    var c = addItem(line, null, {quiet:true});
+    if(c){ changes.push(c); names.push(parseEntry(line).name); }
+  });
+  if(!changes.length) return;
+  var shown = names.slice(0, 4).join(", ") + (names.length > 4 ? " ועוד " + (names.length - 4) : "");
+  flash("🎤 נוספו " + names.length + ": " + shown, {
+    label: "ביטול",
+    run: function(){ undoPack(changes); }
+  });
+}
+
+/* The mic button. Shown only where the browser can listen; elsewhere the
+   add bar is unchanged (most phone keyboards have their own mic anyway). */
+(function(){
+  var Rec = window.SpeechRecognition || window.webkitSpeechRecognition;
+  var btn = document.getElementById("btn-mic");
+  if(!Rec || !btn || !window.isSecureContext) return;
+  btn.hidden = false;
+
+  var form = document.getElementById("add-form");
+  var input = document.getElementById("add-input");
+  var rec = null, heard = "", failed = null, placeholder = input.placeholder;
+
+  var ERRORS = {
+    "not-allowed": "צריך לאשר לדפדפן גישה למיקרופון.",
+    "service-not-allowed": "צריך לאשר לדפדפן גישה למיקרופון.",
+    "audio-capture": "לא נמצא מיקרופון במכשיר.",
+    "network": "זיהוי דיבור צריך חיבור לאינטרנט.",
+    "language-not-supported": "הדפדפן הזה לא מזהה דיבור בעברית."
+  };
+
+  function done(){
+    btn.classList.remove("on");
+    form.classList.remove("listening");
+    btn.setAttribute("aria-label", "הוספה בקול");
+    input.placeholder = placeholder;
+    input.readOnly = false;
+  }
+
+  btn.addEventListener("click", function(){
+    if(rec){ rec.stop(); return; }
+    heard = ""; failed = null;
+    rec = new Rec();
+    rec.lang = "he-IL";
+    rec.interimResults = true;
+    rec.continuous = false;
+    rec.maxAlternatives = 1;
+
+    rec.onstart = function(){
+      closeSuggest();
+      input.value = "";
+      input.readOnly = true;
+      input.placeholder = "מקשיב… אפשר לומר כמה מוצרים";
+      btn.classList.add("on");
+      form.classList.add("listening");
+      btn.setAttribute("aria-label", "סיום הקלטה");
+    };
+    rec.onresult = function(e){
+      var fin = "", mid = "";
+      for(var i=0;i<e.results.length;i++){
+        var r = e.results[i];
+        if(r.isFinal) fin += r[0].transcript + " ";
+        else mid += r[0].transcript + " ";
+      }
+      heard = (fin + mid).replace(/\s+/g," ").trim();
+      input.value = heard;
+    };
+    rec.onerror = function(e){ failed = e.error; };
+    rec.onend = function(){
+      rec = null;
+      done();
+      input.value = "";
+      if(heard){ handleVoice(heard); return; }
+      if(failed === "aborted") return;
+      flash(ERRORS[failed] || "לא שמעתי כלום. אפשר לנסות שוב.");
+    };
+
+    try{ rec.start(); }
+    catch(err){ rec = null; done(); flash("לא הצלחתי להפעיל את המיקרופון."); }
+  });
+
+  /* Don't keep listening in the background after switching apps. */
+  document.addEventListener("visibilitychange", function(){
+    if(document.hidden && rec){ failed = "aborted"; heard = ""; rec.abort(); }
+  });
+})();
+
 /* ----------------------------------------------------------------- wire */
+
+/* One entry from the add bar: a command, a pack, or an item. Returns false
+   when what was entered should stay in the box for another try. */
+function runEntry(raw){
+  var cmd = parseCommand(raw);
+  if(cmd){
+    var entries = commandEntries(cmd);
+    var live = entries.filter(function(x){ return !x.muted; });
+    if(live.length === 1){
+      live[0].run();
+    } else if(!live.length){
+      flash(entries[0] ? entries[0].label : "לא נמצא");
+      return false;
+    } else {
+      flash("יש כמה כאלה — בחרו אחד");
+      return false;
+    }
+    return true;
+  }
+  var exactPack = sortedPacks().filter(function(p){ return slug(p.name) === slug(raw); })[0];
+  if(exactPack) addPack(exactPack);
+  else addItem(raw);
+  return true;
+}
 
 document.getElementById("add-form").addEventListener("submit", function(e){
   e.preventDefault();
@@ -2649,26 +2979,9 @@ document.getElementById("add-form").addEventListener("submit", function(e){
   var picked = (suggestIdx >= 0) ? suggestList[suggestIdx] : null;
   if(picked && !picked.muted){
     picked.run();
-  } else {
-    var cmd = parseCommand(raw);
-    if(cmd){
-      var entries = commandEntries(cmd);
-      var live = entries.filter(function(x){ return !x.muted; });
-      if(live.length === 1){
-        live[0].run();
-      } else if(!live.length){
-        /* Keep what they typed so a typo is one edit away from working. */
-        flash(entries[0] ? entries[0].label : "לא נמצא");
-        return;
-      } else {
-        flash("יש כמה כאלה — בחרו אחד");
-        return;
-      }
-    } else {
-      var exactPack = sortedPacks().filter(function(p){ return slug(p.name) === slug(raw); })[0];
-      if(exactPack) addPack(exactPack);
-      else addItem(raw);
-    }
+  } else if(!runEntry(raw)){
+    /* Keep what they typed so a typo is one edit away from working. */
+    return;
   }
   input.value = "";
   closeSuggest();
